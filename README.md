@@ -1,177 +1,233 @@
 # dsh-audio-input
 
-**Speak into the DeepSeek Harness Web GUI composer.** A DSH web plugin that
-adds a microphone button to the message input; dictation is transcribed
-**on your Mac** with the native Apple Speech framework
-(`SFSpeechRecognizer` + `AVAudioEngine`) — no cloud API key, no audio
-leaves the machine (unless you choose server-based recognition).
+**Speak into the DeepSeek Harness Web GUI.** A DSH web plugin that adds a
+microphone button to the message composer. Dictation uses the **native Apple
+Speech framework** (SFSpeechRecognizer) running as a small helper process on
+the Mac whose microphone you use — no cloud API key, no audio leaves the
+machine.
 
-## What you get
+## How it works
 
-- A **mic button** at the right end of the composer tool row
-  (`conversation.input.right`). Click to start dictation, click again to
-  stop and insert the final transcript into the draft.
-- A **live-transcript strip** above the composer card
-  (`conversation.input.dock`) showing the partials as you speak and any
-  surfaced errors.
-- One dictation session at a time; if you start dictation and switch
-  sessions, the button in other sessions stays disabled until it finishes.
+- **Browser half** — the mic button and the live-transcript strip
+  (conversation.input.right / conversation.input.dock). Click to start,
+  click again to stop; the final transcript is inserted into the composer
+  draft, ready for you to press send.
+- **Server half** — a cordis plugin that exposes small JSON routes on the
+  web server and relays dictation control and transcripts between the
+  browser and the helper process.
+- **Helper process** — dsh-audio-speech, a ~130 KB native binary built from
+  native/SpeechCapture.swift. It captures the microphone with AVAudioEngine
+  and recognizes speech with SFSpeechRecognizer on the machine it runs on.
+
+Two modes:
+
+| Mode | Helper runs on | Use when |
+|---|---|---|
+| **local** | the dsh server Mac | you are sitting at the server Mac |
+| **remote** | another Mac on the network | you access the GUI from another Mac — mic + recognition happen there, only text travels |
+
+The browser automatically uses **remote mode when a helper is connected**,
+otherwise local mode.
 
 ## Requirements
 
-- macOS (14+ recommended; the Apple Speech framework is macOS-only)
-- The DeepSeek Harness Web profile (`dsh web`)
-- Xcode Command Line Tools are needed only to rebuild the native helper from
-  source — the shipped binary is already compiled.
+- dsh server: macOS, the Web profile (dsh web)
+- Remote client machine: any OS with a browser — the mic button works from
+  anywhere. **Remote dictation additionally needs macOS on the client** (the
+  helper is a Mac binary); the one-time helper setup below is done on that
+  Mac.
+- Xcode Command Line Tools are needed **only** to rebuild the helper from
+  source — the repo ships the compiled binary.
 
-## Install
+---
 
-The plugin ships a compiled native helper, so installation needs no build
-step. From anywhere:
+## Setup — Server side
+
+Run these on the **server Mac**, once.
+
+### 1. Install the plugin
+
+From the plugin checkout (after cloning):
 
 ```bash
 dsh plugin --profile web add link:/path/to/dsh-audio-input
 ```
 
-That installs the package into `~/.dsh/profiles/web`, appends
-`dsh-audio-input` to the profile's bundle layers (its `cordis.patch.yml`
-inserts the `audio-input` host row), and the browser half is picked up
-through the package's `dsh.client` declaration. **Restart `dsh web`**
-after installing.
+This installs the package into ~/.dsh/profiles/web, appends it to the
+profile's bundle layers, and its cordis.patch.yml inserts the audio-input
+host row. (A GitHub install without a local checkout also works:
+`dsh plugin --profile web add git+ssh://git@github.com/<you>/dsh-audio-input.git`
+— the built lib/ and native/bin/ artifacts are committed, so no build step
+runs on install.)
 
-### First use: permissions
+### 2. Configure the remote token
 
-macOS asks once for **Speech Recognition** and **Microphone** access. The
-prompt is attributed to the app that launched the harness (Terminal, iTerm,
-the IDE, …) — approve both. If you missed the prompt or denied it:
+Edit ~/.dsh/profiles/web/cordis.patch.yml and add an **id-targeted config
+patch** (the audio-input row already exists — do **not** use `- insert:`,
+which would create a broken duplicate):
+
+```yaml
+# dsh-audio-input: sets the shared secret for the remote helper.
+- id: audio-input
+  config:
+    remoteToken: 'choose-any-secret-string'
+```
+
+The token is a password you invent — it must match exactly on the remote
+helper (see below). Leaving it unset disables remote dictation entirely.
+
+### 3. Restart
+
+Stop dsh web (Ctrl-C in its terminal), then start it again the same way.
+
+Restarting is required after installing the plugin, after config changes,
+and after updating the plugin.
+
+### 4. Verify (optional but recommended)
+
+```bash
+# token-gated route — the bearer value must match your config
+curl -H 'Authorization: Bearer choose-any-secret-string' http://127.0.0.1:3080/audio-input/remote/commands
+# expected: {"ok":true,"command":null}
+```
+
+---
+
+## Setup — Remote side
+
+Run these on the **remote Mac** (the one you dictate at), once. The only
+thing you need is the server's address — e.g. 192.168.0.101 (find it on the
+server with `ipconfig getifaddr en0`, or in the URL line printed when
+`dsh web` starts).
+
+### 1. Download the helper straight from the server
+
+The server serves the compiled binary — no file-transfer tooling needed:
+
+```bash
+curl -o ~/dsh-audio-speech http://<SERVER-IP>:3080/audio-input/helper
+chmod +x ~/dsh-audio-speech
+```
+
+**Verify it is the binary, not a web page** (the GUI answers unknown paths
+with HTML, which produces a confusing "syntax error" when run):
+
+```bash
+file ~/dsh-audio-speech
+# must print: Mach-O 64-bit executable arm64
+# if it prints something about HTML/text, the download was wrong — retry
+```
+
+> Alternative without the server: copy native/bin/dsh-audio-speech from the
+> plugin repo, or build it there with `pnpm build:native` (requires Xcode
+> Command Line Tools). Apple-silicon (arm64) only.
+
+### 2. Run the helper
+
+```bash
+~/dsh-audio-speech --remote http://<SERVER-IP>:3080 --token 'choose-any-secret-string'
+```
+
+- Replace <SERVER-IP> with the server's real address and the token with the
+  exact value from step 2 on the server. **Do not keep the angle brackets** —
+  `<` and `>` are shell redirection operators.
+- The helper polls the server for start/stop commands every 0.5 s and stays
+  alive across dictation sessions. Keep its terminal window open (or use
+  `nohup ~/dsh-audio-speech ... &`); closing it disables remote dictation.
+
+### 3. First-use permissions (on the remote Mac)
+
+macOS asks once for **Speech Recognition** and **Microphone** access,
+attributed to the app that launched the helper (Terminal, iTerm, SSH, ...):
 
 - System Settings → Privacy & Security → **Speech Recognition** → allow
 - System Settings → Privacy & Security → **Microphone** → allow
 
-If the helper reports `speech-permission-pending` (non-interactive launch
-contexts), grant the permissions and click the mic again.
+If the helper was launched over SSH (no GUI prompt), it reports
+`speech-permission-pending` — grant both permissions in System Settings on
+the remote Mac, then simply click the mic button again (the helper keeps
+running and retries).
 
-### Configuration
+---
 
-Optional row config in your profile's `cordis.patch.yml`:
+## Daily use
 
-```yaml
-- id: audio-input
-  config:
-    locale: 'en-US'    # BCP 47 recognizer locale (default en-US)
-    onDevice: false    # true = force on-device recognition (offline)
-    remoteToken: ''    # shared secret enabling remote dictation (see below)
-```
+1. Click the **mic button** at the right end of the composer tool row.
+2. Speak — partials appear live in the strip above the composer.
+3. Click the mic button **again** to stop; the final transcript is inserted
+   into the composer draft.
+4. Review, press **send**.
 
-## Remote dictation (another Mac)
+Tips:
 
-When you open the GUI from another Mac on the same network, the mic button
-listens to **that Mac's** microphone and recognizes speech **on that Mac** —
-no audio travels the intranet, only text. The recognition still uses the
-Apple Speech framework, running locally on the remote Mac via the same helper
-binary.
+- One dictation at a time; switching sessions while recording keeps the
+  button in other sessions disabled until it finishes.
+- The strip above the composer shows errors (permissions, helper offline,
+  ...) instead of failing silently.
 
-1. **On the server Mac**, set a shared secret in the profile's
-   `cordis.patch.yml` (any value, treat it like a password):
+## Configuration reference
 
-   ```yaml
-   - id: audio-input
-     config:
-       remoteToken: 'your-shared-secret'
-   ```
+Set these under `- id: audio-input` + `config:` in the profile's
+cordis.patch.yml (all optional):
 
-   and restart `dsh web`.
+| Key | Default | Meaning |
+|---|---|---|
+| locale | 'en-US' | BCP 47 recognizer locale, e.g. 'zh-CN', 'de-DE' |
+| onDevice | false | true forces on-device recognition (fully offline; narrower language support) |
+| remoteToken | '' | Shared secret for the remote helper. Empty = remote dictation disabled |
 
-2. **On the remote Mac**, copy the helper binary (it's in the plugin repo at
-   `native/bin/dsh-audio-speech`, or build it with `pnpm build:native`)
-   and run it once — it stays alive and answers the mic button:
+## Troubleshooting
 
-   ```bash
-   ./dsh-audio-speech --remote http://<dsh-server-ip>:3080 --token 'your-shared-secret'
-   # or from another Mac over ssh: ssh user@mac './dsh-audio-speech --remote ... &'
-   ```
+| Symptom | Cause / fix |
+|---|---|
+| `line 1: syntax error ... '<!doctype html>'` when running the helper | The downloaded file is the web GUI's HTML. Re-fetch with the exact /audio-input/helper URL and check with `file` (see Remote side, step 1). |
+| Mic click shows `remote-offline` | No helper is connected. Start the helper on the remote Mac (--remote + matching --token), or check it did not exit. |
+| `unauthorized` / dictation never starts | Token mismatch. Compare the helper's --token with remoteToken in the profile patch — they must be identical; restart `dsh web` after changing the patch. |
+| `speech-permission-pending` | Permission prompt never appeared (SSH/agent launch). Grant Speech Recognition + Microphone in System Settings on that Mac, then click the mic again. |
+| `speech-permission-denied` / `mic-permission-denied` | Permissions were denied. Allow them in System Settings → Privacy & Security, then retry. |
+| Second mic click reports `dictation already in phase recording` | Outdated client bundle — update the plugin and **restart `dsh web`** (the restart loads the new browser bundle). |
+| Stop click seems to hang for ~8 s | The remote helper did not answer the stop command (it may have died). Restart the helper; check its terminal for errors. |
+| Local mode: mic opens on the wrong machine | Local mode uses the server Mac's mic. Prefer remote mode (start the helper on your Mac) whenever you are not at the server. |
 
-3. Use the mic button as usual — the chip shows “Listening on the remote
-   Mac…”. macOS asks for **Speech Recognition** and **Microphone** permission
-   on the remote Mac the first time (attributed to whatever launched the
-   helper there).
+## Security notes
 
-How it works: the helper polls `/audio-input/remote/commands` on the server
-every 0.5 s for start/stop (bearer-token authenticated) and POSTs
-partial/final/error events back; the server merges them into the same status
-snapshot the browser polls. If no helper is registered, `start` reports a
-clear `remote-offline` error instead of silently using the server Mac's mic.
-The helper survives individual dictation sessions and recovers from
-recognition errors without exiting; kill it with Ctrl-C when done.
-
-The remote endpoints are enabled only when `remoteToken` is set — with the
-default empty value every request is rejected. The local (server-Mac mic)
-mode is unaffected: it is used whenever no remote helper is connected.
-
-## How it works
-
-```
-┌──────────────────────────┐      POST /audio-input/status|start|stop
-│  dsh web (host half)     │ ◄────────────────────────────────┐
-│  lib/index.js            │                                  │
-│  └─ DictationController  │                                  │
-│     spawns + parses NDJSON stdout                           │
-└────────────┬─────────────┘                                  │
-             │ stdin {"command":"stop"} / EOF / SIGTERM       │
-┌────────────▼─────────────┐      JSON lines on stdout       │
-│ native/bin/dsh-audio-    │ ────────────────────────────────┘
-│ speech (Swift helper)    │
-│  SFSpeechRecognizer      │
-│  + AVAudioEngine tap     │
-└──────────────────────────┘
-```
-
-- **Host half** (`src/index.ts`): a cordis plugin that registers three
-  same-origin JSON routes on the web server and owns one helper subprocess
-  per dictation session. The browser polls `/audio-input/status` while
-  dictation is active, so partials stream and helper-side errors surface
-  without any event channel.
-- **Native helper** (`native/SpeechCapture.swift`): captures the
-  microphone with `AVAudioEngine`, streams buffers into
-  `SFSpeechAudioBufferRecognitionRequest`, and speaks a line-delimited
-  JSON protocol (partial/final/stopped/error events; `stop` command on
-  stdin). Graceful shutdown on stdin EOF, the stop command, or SIGTERM
-  (async-signal-safe self-pipe).
-- **Browser half** (`src/client/`): two composer-slot entries over one
-  module store — the mic button owns the lifecycle RPCs and the commit-into-
-  draft action; the dock chip renders live partials and errors. Like the
-  shipped `dsh-lan-access` plugin it is dependency-light: only the frozen
-  platform module table (`react`, cordis, ui-slots) is external in the
-  client bundle.
-
-### Why webserver routes and not the Typert gateway?
-
-The plugin targets the Web profile only and needs no shared assembly: plain
-routes are version-proof (they work on any harness that mounts the
-webserver) and trivially debuggable with `curl`.
+- `remoteToken` is the only fence between the two machines and the rest of
+  your LAN. Anyone with the token can start dictation and inject
+  transcripts; anyone *without* it gets `401`. Treat it like a password (a
+  random string is best: `openssl rand -hex 16`).
+- The token sits in the helper's command line and in the profile patch — do
+  not reuse a valuable password for it.
+- The remote endpoints only exist when `remoteToken` is non-empty; the
+  default (empty) rejects every remote request.
 
 ## Build from source
 
 ```bash
-pnpm build          # tsdown: lib/index.js (host) + lib/client.js (browser)
-pnpm build:native   # swiftc: native/bin/dsh-audio-speech (needs Xcode CLT)
+pnpm build          # tsdown: lib/index.js (server half) + lib/client.js (browser half)
+pnpm build:native   # swiftc: native/bin/dsh-audio-speech (macOS SDK required)
 pnpm typecheck      # tsc --noEmit
+node scripts/smoke-host.mjs   # end-to-end smoke test (routes + helper)
 ```
 
-`lib/` and `native/bin/` are committed so GitHub installs work without a
+lib/ and native/bin/ are committed so installs from GitHub work without a
 build step; rebuild after source changes.
 
 ## Debugging
 
 ```bash
-# The routes answer immediately — no browser needed:
+# every route answers directly — no browser needed:
 curl -s -X POST http://127.0.0.1:3080/audio-input/status
 curl -s -X POST http://127.0.0.1:3080/audio-input/start -H 'content-type: application/json' -d '{}'
 curl -s -X POST http://127.0.0.1:3080/audio-input/stop
+curl -s -o ~/x http://127.0.0.1:3080/audio-input/helper   # the binary
+# remote helper traffic (token required):
+curl -s -H 'Authorization: Bearer <token>' http://127.0.0.1:3080/audio-input/remote/commands
+curl -s -X POST -H 'Authorization: Bearer <token>' -H 'content-type: application/json' \
+  -d '{"type":"error","code":"probe","message":"hi"}' http://127.0.0.1:3080/audio-input/remote/events
 ```
 
-Override the helper binary with `DSH_AUDIO_SPEECH_BIN=/path/to/binary` on
-the `dsh web` process.
+Override the helper binary the server spawns (local mode) with
+`DSH_AUDIO_SPEECH_BIN=/path/to/binary` on the `dsh web` process.
 
 ## License
 
