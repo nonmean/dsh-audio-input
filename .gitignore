@@ -1,0 +1,6 @@
+node_modules/
+*.tsbuildinfo
+.DS_Store
+# NOTE: lib/ and native/bin/ are committed on purpose — the plugin is installed
+# from GitHub without a build step, so the built host half, browser bundle, and
+# the compiled native helper ship with the repo. Rebuild with: pnpm build && pnpm build:native

@@ -1,0 +1,20 @@
+# dsh-audio-input bundle patch
+#
+# This file is the `dsh.bundle.patch` layer of the package: when installed
+# through the official CLI —
+#
+#   dsh plugin --profile web add link:/path/to/dsh-audio-input
+#
+# — the command appends `dsh-audio-input` to `dsh.profile.bundles` and the
+# profile boot merges THIS patch (an insert of the host row) like any manual
+# cordis.patch.yml mount line. The browser half ships via the package.json
+# `dsh.client` declaration and needs no separate roster row.
+
+# The host row.
+- insert:
+    - id: audio-input
+      name: 'dsh-audio-input'
+      # Optional row config (defaults shown):
+      # config:
+      #   locale: 'en-US'   # BCP 47 recognizer locale
+      #   onDevice: false   # force on-device recognition (offline)
