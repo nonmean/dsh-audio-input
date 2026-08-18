@@ -87,9 +87,13 @@ export function DictationButton({ sessionId, inputActions, useInput, }: Dictatio
   const activeElsewhere = active && state.ownerSession !== sessionId
   const disabled = busy || (active && state.ownerSession !== sessionId)
 
-  // Poll while dictation is active anywhere (or an RPC is in flight).
+  // Poll while dictation is active anywhere, while this button started it
+  // (recording), or while an RPC is in flight. The `recording` term matters:
+  // the start RPC's busy flip would otherwise stop polling before the first
+  // status poll lands, leaving the store's phase stuck on 'idle' — which is
+  // what made the second click look like a start instead of a stop.
   useEffect(() => {
-    if (!active && !state.busy) return
+    if (!active && !state.busy && !recording) return
     let cancelled = false
     const tick = async (): Promise<void> => {
       const result = await audioInputStatus()
@@ -106,14 +110,20 @@ export function DictationButton({ sessionId, inputActions, useInput, }: Dictatio
       cancelled = true
       clearInterval(id)
     }
-  }, [active, state.busy])
+  }, [active, state.busy, recording])
 
   const handleClick = useCallback(async () => {
     if (disabled) return
     const hostPhase = getAudioInputState().status?.phase ?? 'idle'
-    if (hostPhase === 'recording' || hostPhase === 'starting') {
-      // Stop and commit into this session's draft.
-      if (state.ownerSession !== sessionId) return
+    // Stop when this button started the dictation (local truth) OR the host
+    // reports an active phase. The local `recording` flag is authoritative:
+    // the host phase may lag behind the click, and a stale store phase must
+    // never turn a stop click into a second start.
+    if (recording || hostPhase === 'recording' || hostPhase === 'starting') {
+      // Only the session that started dictation may stop it — unless this
+      // button itself started it (recording), in which case proceed even if
+      // the owner marker was clobbered by a transient error patch.
+      if (!recording && getAudioInputState().ownerSession !== sessionId) return
       setBusy(true)
       try {
         const result = await audioInputStop()
@@ -146,7 +156,7 @@ export function DictationButton({ sessionId, inputActions, useInput, }: Dictatio
     } finally {
       setBusy(false)
     }
-  }, [disabled, sessionId, inputActions, state.ownerSession])
+  }, [disabled, sessionId, inputActions, recording, state.ownerSession])
 
   const aria = recording
     ? translate('buttonAriaStop')
