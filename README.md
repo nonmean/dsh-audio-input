@@ -60,7 +60,53 @@ Optional row config in your profile's `cordis.patch.yml`:
   config:
     locale: 'en-US'    # BCP 47 recognizer locale (default en-US)
     onDevice: false    # true = force on-device recognition (offline)
+    remoteToken: ''    # shared secret enabling remote dictation (see below)
 ```
+
+## Remote dictation (another Mac)
+
+When you open the GUI from another Mac on the same network, the mic button
+listens to **that Mac's** microphone and recognizes speech **on that Mac** —
+no audio travels the intranet, only text. The recognition still uses the
+Apple Speech framework, running locally on the remote Mac via the same helper
+binary.
+
+1. **On the server Mac**, set a shared secret in the profile's
+   `cordis.patch.yml` (any value, treat it like a password):
+
+   ```yaml
+   - id: audio-input
+     config:
+       remoteToken: 'your-shared-secret'
+   ```
+
+   and restart `dsh web`.
+
+2. **On the remote Mac**, copy the helper binary (it's in the plugin repo at
+   `native/bin/dsh-audio-speech`, or build it with `pnpm build:native`)
+   and run it once — it stays alive and answers the mic button:
+
+   ```bash
+   ./dsh-audio-speech --remote http://<dsh-server-ip>:3080 --token 'your-shared-secret'
+   # or from another Mac over ssh: ssh user@mac './dsh-audio-speech --remote ... &'
+   ```
+
+3. Use the mic button as usual — the chip shows “Listening on the remote
+   Mac…”. macOS asks for **Speech Recognition** and **Microphone** permission
+   on the remote Mac the first time (attributed to whatever launched the
+   helper there).
+
+How it works: the helper polls `/audio-input/remote/commands` on the server
+every 0.5 s for start/stop (bearer-token authenticated) and POSTs
+partial/final/error events back; the server merges them into the same status
+snapshot the browser polls. If no helper is registered, `start` reports a
+clear `remote-offline` error instead of silently using the server Mac's mic.
+The helper survives individual dictation sessions and recovers from
+recognition errors without exiting; kill it with Ctrl-C when done.
+
+The remote endpoints are enabled only when `remoteToken` is set — with the
+default empty value every request is rejected. The local (server-Mac mic)
+mode is unaffected: it is used whenever no remote helper is connected.
 
 ## How it works
 

@@ -14,6 +14,7 @@ export type AudioInputDict = {
   buttonAriaBusy: string
   buttonAriaElsewhere: string
   chipRecording: string
+  chipRecordingRemote: string
   chipStarting: string
   chipStopping: string
   chipError: string
@@ -29,6 +30,7 @@ export const zh: AudioInputDict = {
   buttonAriaBusy: '语音输入处理中',
   buttonAriaElsewhere: '语音输入已在其他会话中激活',
   chipRecording: '正在聆听…',
+  chipRecordingRemote: '正在通过远程 Mac 聆听…',
   chipStarting: '正在启动语音识别…',
   chipStopping: '正在结束…',
   chipError: '语音输入出错',
@@ -44,6 +46,7 @@ export const en: AudioInputDict = {
   buttonAriaBusy: 'Dictation in progress',
   buttonAriaElsewhere: 'Dictation is active in another session',
   chipRecording: 'Listening…',
+  chipRecordingRemote: 'Listening on the remote Mac…',
   chipStarting: 'Starting speech recognition…',
   chipStopping: 'Finishing…',
   chipError: 'Dictation error',

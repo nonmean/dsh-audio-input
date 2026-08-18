@@ -16,5 +16,8 @@
       name: 'dsh-audio-input'
       # Optional row config (defaults shown):
       # config:
-      #   locale: 'en-US'   # BCP 47 recognizer locale
-      #   onDevice: false   # force on-device recognition (offline)
+      #   locale: 'en-US'    # BCP 47 recognizer locale
+      #   onDevice: false    # force on-device recognition (offline)
+      #   remoteToken: ''    # shared secret enabling remote dictation:
+      #                      # run the same helper on another Mac with
+      #                      # --remote http://<this-server>:3080 --token <same>

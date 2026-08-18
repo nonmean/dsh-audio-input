@@ -6,6 +6,9 @@
 /** One dictation lifecycle phase. */
 export type DictationPhase = 'idle' | 'starting' | 'recording' | 'stopping'
 
+/** Where the current dictation's audio is captured and recognized. */
+export type DictationSource = 'local' | 'remote'
+
 /** A stable, machine-readable audio-input failure. */
 export interface DictationError {
   readonly code: string
@@ -32,4 +35,12 @@ export interface DictationStatus {
   readonly seq: number
   /** Last surfaced error, if any. */
   readonly error: DictationError | null
+  /**
+   * Capture source of the current dictation: the server Mac's microphone
+   * (local helper) or a remote Mac's (helper running there with --remote).
+   * Null while idle.
+   */
+  readonly source: DictationSource | null
+  /** Whether a remote helper is currently registered (heartbeat window). */
+  readonly remoteConnected: boolean
 }

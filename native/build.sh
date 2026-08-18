@@ -6,6 +6,7 @@ cd "$(dirname "$0")"
 mkdir -p bin
 swiftc -O -swift-version 5 \
   -target arm64-apple-macosx14.0 \
+  -import-objc-header ExceptionCatcher.h \
   -o bin/dsh-audio-speech \
-  SpeechCapture.swift
+  SpeechCapture.swift ExceptionCatcher.m
 echo "built $(pwd)/bin/dsh-audio-speech"

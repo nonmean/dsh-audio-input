@@ -2,26 +2,36 @@
 // plugin.
 //
 // Uses the Apple Speech framework (SFSpeechRecognizer) with an AVAudioEngine
-// microphone tap. Speaks a line-delimited JSON protocol on stdout and accepts
-// line-delimited JSON commands on stdin, so the harness host half can drive a
-// long-lived helper process instead of re-requesting permissions per utterance.
+// microphone tap. Two modes:
 //
-// Output events (one JSON object per line, stdout):
+// LOCAL (default): spawned by the harness host half on the server Mac. Speaks
+// a line-delimited JSON protocol on stdout and accepts line-delimited JSON
+// commands on stdin. The harness drives one dictation session per process.
+//
+// REMOTE (--remote <base-url> --token <secret>): runs on a different Mac on
+// the network (same binary, launched there). Captures THAT Mac's microphone
+// and recognizes locally; the harness server drives it over HTTP — the
+// helper polls {base}/audio-input/remote/commands for start/stop and posts
+// events to {base}/audio-input/remote/events with a Bearer token. Only text
+// travels the wire; the helper stays alive across dictation sessions.
+//
+// Output events (one JSON object per line, stdout — and POSTed in remote
+// mode):
 //   {"type":"ready","locale":"en-US"}
 //   {"type":"partial","seq":1,"text":"..."}
 //   {"type":"final","seq":2,"text":"..."}
 //   {"type":"stopped","seq":3,"text":"..."}
 //   {"type":"error","code":"...","message":"..."}
-// Input commands (one JSON object per line, stdin):
+// Input commands (one JSON object per line, stdin, local mode only):
 //   {"command":"stop"}   — end the audio request, flush the final, exit 0
 //
 // Exit codes: 0 clean stop, 1 runtime error, 2 speech permission denied,
 // 3 microphone permission denied, 4 recognizer unavailable, 5 permission
 // pending (non-interactive context — approve in System Settings and retry).
 //
-// The harness process and this helper share the launching app's TCC identity,
-// so the macOS permission prompts appear once, attributed to the app that
-// launched the harness (Terminal, iTerm, the IDE, ...).
+// The harness process and this helper share the launching app's TCC identity
+// (in remote mode: whatever app launched the helper on the remote Mac), so
+// the macOS permission prompts appear once, attributed to that app.
 //
 // NOTE: signal handlers MUST be registered from top-level code (direct
 // signal() calls at file scope). On this toolchain, installing them from
@@ -47,12 +57,24 @@ struct InCommand: Decodable {
   let command: String?
 }
 
+struct RemoteCommand: Decodable {
+  let command: String?
+  let locale: String?
+}
+
+struct RemoteResponse: Decodable {
+  let ok: Bool?
+  let command: RemoteCommand?
+}
+
 // MARK: - Arguments
 
 final class Options {
   var locale = "en-US"
   var onDevice = false
   var showIntermediate = true
+  var remoteBase: URL?
+  var remoteToken: String?
 
   static func parse(_ args: [String]) -> Options {
     let options = Options()
@@ -66,6 +88,14 @@ final class Options {
         options.onDevice = true
       case "--no-intermediate":
         options.showIntermediate = false
+      case "--remote":
+        index += 1
+        if index < args.count, let url = URL(string: args[index]) {
+          options.remoteBase = url
+        }
+      case "--token":
+        index += 1
+        if index < args.count { options.remoteToken = args[index] }
       case "--help", "-h":
         printHelp()
         exit(0)
@@ -79,6 +109,7 @@ final class Options {
 
   private static func printHelp() {
     print("dsh-audio-speech [--locale <id>] [--on-device] [--no-intermediate]")
+    print("                 [--remote <server-base-url> --token <secret>]")
   }
 }
 
@@ -123,8 +154,21 @@ final class SpeechCapture: NSObject {
   private var started = false
   private var stopping = false
   private var stopped = false
+  private var stopRequested = false
   private var lastPartial = ""
   private var signalSource: DispatchSourceRead?
+  /// The command-poll loop occupies its queue forever (blocking while loop),
+  /// so event POSTs need their OWN queue — a shared serial queue would starve.
+  private let remoteCommandQueue = DispatchQueue(label: "dsh-audio-input.remote-commands")
+  private let remoteEventQueue = DispatchQueue(label: "dsh-audio-input.remote-events")
+  private var remoteLoopRunning = false
+  /// Ephemeral session: a CLI helper must not write a disk cache (sandboxed
+  /// contexts cannot open ~/Library/Caches/<name>/Cache.db and would abort).
+  private static let session: URLSession = {
+    let config = URLSessionConfiguration.ephemeral
+    config.timeoutIntervalForRequest = 3
+    return URLSession(configuration: config)
+  }()
 
   init(options: Options) {
     self.options = options
@@ -134,7 +178,7 @@ final class SpeechCapture: NSObject {
   /// Whether the engine is live (used by the signal handler).
   var isStarted: Bool { started }
 
-  /// Entry point: resolve permissions, then start recognition and the stdin command loop.
+  /// Entry point: install the signal self-pipe, then run the selected mode.
   func run() -> Never {
     // Self-pipe: the signal handler (async-signal-safe) writes one byte; the
     // read source below converts it into a graceful stop on the main queue.
@@ -160,26 +204,57 @@ final class SpeechCapture: NSObject {
     source.resume()
     signalSource = source
 
+    if options.remoteBase != nil {
+      startRemoteLoop()
+    } else {
+      beginPermissionFlow()
+      watchStdin()
+    }
+
+    RunLoop.main.run()
+    fatalError("unreachable")
+  }
+
+  // MARK: - Permission flow
+
+  /// Resolve speech + microphone permissions, then start recognition.
+  /// TEST HOOK: DSH_AUDIO_SKIP_PERMISSIONS=1 skips both permission requests
+  /// (sandboxed CI cannot reach the TCC prompt; the engine start itself then
+  /// reports any real mic failure through the normal error event).
+  private func beginPermissionFlow() {
     guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: options.locale)) else {
       fail(code: "recognizer-unavailable",
            message: "SFSpeechRecognizer unavailable for locale \(options.locale)")
       exit(4)
     }
     self.recognizer = recognizer
+    if ProcessInfo.processInfo.environment["DSH_AUDIO_SKIP_PERMISSIONS"] == "1" {
+      startRecognition()
+      return
+    }
 
+    let watchdogMs = Int(ProcessInfo.processInfo.environment["DSH_AUDIO_PERMISSION_WATCHDOG_MS"] ?? "") ?? 20_000
     // Watchdog: in non-interactive contexts (launchd agents, SSH sessions,
     // sandboxed CI) the TCC prompt never appears and requestAuthorization
     // never settles; report the pending state instead of hanging forever.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 20) { [self] in
-      if !started && !stopped {
+    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(watchdogMs)) { [self] in
+      if !started && !stopped && !stopRequested {
         fail(code: "speech-permission-pending",
              message: "Speech recognition permission is still pending — approve it in "
                + "System Settings > Privacy & Security > Speech Recognition (and Microphone), then retry")
-        exit(5)
+        if options.remoteBase != nil {
+          resetForNextSession()
+        } else {
+          exit(5)
+        }
       }
     }
 
     SFSpeechRecognizer.requestAuthorization { [self] status in
+      guard !stopRequested else {
+        stopRequested = false
+        return
+      }
       switch status {
       case .authorized:
         requestMicrophonePermission()
@@ -187,26 +262,43 @@ final class SpeechCapture: NSObject {
         fail(code: "speech-permission-denied",
              message: "Speech recognition permission denied (status \(status.rawValue)); "
                + "grant it in System Settings > Privacy & Security > Speech Recognition")
-        exit(2)
+        if options.remoteBase != nil {
+          resetForNextSession()
+        } else {
+          exit(2)
+        }
       @unknown default:
         fail(code: "speech-permission-denied", message: "Unknown speech recognition authorization status")
-        exit(2)
+        if options.remoteBase != nil {
+          resetForNextSession()
+        } else {
+          exit(2)
+        }
       }
     }
-
-    RunLoop.main.run()
-    fatalError("unreachable")
   }
 
   private func requestMicrophonePermission() {
+    guard !stopRequested else {
+      stopRequested = false
+      return
+    }
     if #available(macOS 14.0, *) {
       AVAudioApplication.requestRecordPermission { [self] granted in
+        guard !stopRequested else {
+          stopRequested = false
+          return
+        }
         if granted {
           startRecognition()
         } else {
           fail(code: "mic-permission-denied",
                message: "Microphone permission denied; grant it in System Settings > Privacy & Security > Microphone")
-          exit(3)
+          if options.remoteBase != nil {
+            resetForNextSession()
+          } else {
+            exit(3)
+          }
         }
       }
     } else {
@@ -214,11 +306,18 @@ final class SpeechCapture: NSObject {
     }
   }
 
+  // MARK: - Recognition
+
   private func startRecognition() {
     guard let recognizer else { return }
     if !recognizer.isAvailable {
       fail(code: "recognizer-unavailable", message: "Speech recognizer is not available")
-      exit(4)
+      if options.remoteBase != nil {
+        resetForNextSession()
+      } else {
+        exit(4)
+      }
+      return
     }
     recognizer.supportsOnDeviceRecognition
       = options.onDevice && recognizer.supportsOnDeviceRecognition
@@ -230,15 +329,44 @@ final class SpeechCapture: NSObject {
 
     let inputNode = engine.inputNode
     let format = inputNode.outputFormat(forBus: 0)
-    do {
+    // installTap raises an NSException (not a Swift error) on audio-device
+    // edge cases; the ObjC trampoline converts it into a graceful failure.
+    var tapFailure: String?
+    DSHRunCatching({
       inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
         request.append(buffer)
       }
+    }, { exception in
+      tapFailure = exception.reason ?? exception.name.rawValue
+    })
+    if let tapFailure {
+      fail(code: "engine-start-failed", message: "Failed to install the microphone tap: \(tapFailure)")
+      if options.remoteBase != nil {
+        resetForNextSession()
+      } else {
+        exit(1)
+      }
+      return
+    }
+    var startFailure: String?
+    DSHRunCatching({ [self] in
       engine.prepare()
-      try engine.start()
-    } catch {
-      fail(code: "engine-start-failed", message: "Failed to start audio engine: \(error.localizedDescription)")
-      exit(1)
+      do {
+        try engine.start()
+      } catch {
+        startFailure = error.localizedDescription
+      }
+    }, { exception in
+      startFailure = exception.reason ?? exception.name.rawValue
+    })
+    if let startFailure {
+      fail(code: "engine-start-failed", message: "Failed to start audio engine: \(startFailure)")
+      if options.remoteBase != nil {
+        resetForNextSession()
+      } else {
+        exit(1)
+      }
+      return
     }
 
     task = recognizer.recognitionTask(with: request) { [self] result, error in
@@ -249,26 +377,176 @@ final class SpeechCapture: NSObject {
         } else {
           fail(code: "recognition-failed", message: "Speech recognition failed: \(error.localizedDescription)")
           stopCleanup()
-          exit(1)
+          if options.remoteBase != nil {
+            resetForNextSession()
+          } else {
+            exit(1)
+          }
         }
         return
       }
       guard let result else { return }
       let text = result.bestTranscription.formattedString
       if result.isFinal {
-        emitter.emit(emitter.nextEvent(type: "final", text: text))
+        emitEvent(type: "final", text: text)
         lastPartial = ""
         finishStopped()
       } else if options.showIntermediate && text != lastPartial {
         lastPartial = text
-        emitter.emit(emitter.nextEvent(type: "partial", text: text))
+        emitEvent(type: "partial", text: text)
       }
     }
 
     started = true
-    emitter.emit(emitter.nextEvent(type: "ready", locale: options.locale))
-    watchStdin()
+    emitEvent(type: "ready", locale: options.locale)
   }
+
+  // MARK: - Control
+
+  func stop() {
+    guard started, !stopping else { return }
+    stopping = true
+    request?.endAudio()
+    // The final result callback (or the stop timeout below) finishes the flow.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [self] in
+      if stopping && !stopped {
+        finishStopped()
+      }
+    }
+  }
+
+  private func finishStopped() {
+    guard !stopped else { return }
+    stopped = true
+    stopCleanup()
+    emitEvent(type: "stopped", text: lastPartial)
+    if options.remoteBase != nil {
+      // Stay alive for the next dictation session.
+      resetForNextSession()
+    } else {
+      exit(0)
+    }
+  }
+
+  /// Return the helper to the idle state (remote mode only).
+  private func resetForNextSession() {
+    started = false
+    stopping = false
+    stopped = false
+    stopRequested = false
+    lastPartial = ""
+    request = nil
+    task = nil
+  }
+
+  private func stopCleanup() {
+    task?.cancel()
+    engine.inputNode.removeTap(onBus: 0)
+    engine.stop()
+    request = nil
+    task = nil
+  }
+
+  private func fail(code: String, message: String) {
+    emitEvent(type: "error", code: code, message: message)
+  }
+
+  // MARK: - Event emission (stdout + remote POST)
+
+  private func emitEvent(type: String, text: String? = nil, code: String? = nil, message: String? = nil, locale: String? = nil) {
+    let event = emitter.nextEvent(type: type, text: text, code: code, message: message, locale: locale)
+    emitter.emit(event)
+    if options.remoteBase != nil {
+      postRemoteEvent(event)
+    }
+  }
+
+  private func postRemoteEvent(_ event: OutEvent) {
+    guard let remoteBase = options.remoteBase else { return }
+    remoteEventQueue.async { [self] in
+      guard let url = URL(string: "audio-input/remote/events", relativeTo: remoteBase) else { return }
+      var request = URLRequest(url: url)
+      request.httpMethod = "POST"
+      request.setValue("application/json", forHTTPHeaderField: "content-type")
+      if let token = options.remoteToken {
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+      }
+      do {
+        request.httpBody = try JSONEncoder().encode(event)
+      } catch {
+        return
+      }
+      _ = syncRequest(request)
+    }
+  }
+
+  // MARK: - Remote mode
+
+  /// Poll the server for start/stop commands; run on a background thread.
+  private func startRemoteLoop() {
+    guard let remoteBase = options.remoteBase, !remoteLoopRunning else { return }
+    remoteLoopRunning = true
+    remoteCommandQueue.async { [self] in
+      while remoteLoopRunning {
+        let command = fetchRemoteCommand(base: remoteBase)
+        if let command {
+          DispatchQueue.main.async { self.handleRemoteCommand(command) }
+        }
+        Thread.sleep(forTimeInterval: 0.5)
+      }
+    }
+  }
+
+  private func fetchRemoteCommand(base: URL) -> RemoteCommand? {
+    guard let url = URL(string: "audio-input/remote/commands", relativeTo: base) else { return nil }
+    var request = URLRequest(url: url)
+    request.httpMethod = "GET"
+    request.timeoutInterval = 3
+    if let token = options.remoteToken {
+      request.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+    }
+    guard let data = syncRequest(request), let response = try? JSONDecoder().decode(RemoteResponse.self, from: data) else {
+      return nil
+    }
+    return response.command
+  }
+
+  private func handleRemoteCommand(_ command: RemoteCommand) {
+    switch command.command {
+    case "start":
+      if !started && !stopping && !stopRequested {
+        beginPermissionFlow()
+      }
+    case "stop":
+      if started {
+        stop()
+      } else if !stopped {
+        // Stop while the permission flow is pending: cancel the pending flow.
+        stopRequested = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in
+          stopRequested = false
+        }
+      }
+    default:
+      break
+    }
+  }
+
+  /// One synchronous HTTP request with a timeout (never on the main thread).
+  private func syncRequest(_ request: URLRequest, timeout: TimeInterval = 3) -> Data? {
+    let semaphore = DispatchSemaphore(value: 0)
+    var result: Data?
+    let task = SpeechCapture.session.dataTask(with: request) { data, _, _ in
+      result = data
+      semaphore.signal()
+    }
+    task.resume()
+    _ = semaphore.wait(timeout: .now() + timeout)
+    task.cancel()
+    return result
+  }
+
+  // MARK: - Local stdin watch
 
   private func watchStdin() {
     DispatchQueue.global(qos: .userInitiated).async { [self] in
@@ -282,38 +560,6 @@ final class SpeechCapture: NSObject {
       // EOF: the harness died or closed the pipe — stop cleanly too.
       DispatchQueue.main.async { self.stop() }
     }
-  }
-
-  func stop() {
-    guard started, !stopping else { return }
-    stopping = true
-    request?.endAudio()
-    // The final result callback (or the stop timeout below) finishes the flow.
-    DispatchQueue.main.asyncAfter(deadline: .now() + 10) { [self] in
-      if !stopped {
-        finishStopped()
-      }
-    }
-  }
-
-  private func finishStopped() {
-    guard !stopped else { return }
-    stopped = true
-    stopCleanup()
-    emitter.emit(emitter.nextEvent(type: "stopped", text: lastPartial))
-    exit(0)
-  }
-
-  private func stopCleanup() {
-    task?.cancel()
-    engine.inputNode.removeTap(onBus: 0)
-    engine.stop()
-    request = nil
-    task = nil
-  }
-
-  private func fail(code: String, message: String) {
-    emitter.emit(emitter.nextEvent(type: "error", code: code, message: message))
   }
 }
 

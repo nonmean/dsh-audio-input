@@ -1,20 +1,30 @@
 /**
  * dsh-audio-input host half.
  *
- * Owns one long-lived helper subprocess (native/bin/dsh-audio-speech, built
- * from native/SpeechCapture.swift) that drives the Apple Speech framework
- * (SFSpeechRecognizer over an AVAudioEngine microphone tap) and speaks a
- * line-delimited JSON protocol on stdout. The browser half reaches this half
- * through three fenced JSON routes on the web server:
+ * Dictation comes from one of two capture sources:
  *
- *   POST /audio-input/status   → { ok: true, status: DictationStatus }
- *   POST /audio-input/start    → { ok: true } | { ok: false, error }
+ * LOCAL — a helper subprocess (native/bin/dsh-audio-speech) spawned by this
+ * host, using the SERVER Mac's microphone and Apple Speech framework.
+ *
+ * REMOTE — the same helper binary running on another Mac on the network
+ * (launched there with --remote <server-url> --token <secret>), using THAT
+ * Mac's microphone and Speech framework. Only text transcripts travel the
+ * wire; the remote helper polls for start/stop commands and posts events
+ * back, so no audio ever leaves the remote machine.
+ *
+ * The browser half reaches this half through five fenced JSON routes on the
+ * web server:
+ *
+ *   POST /audio-input/status          → { ok: true, status: DictationStatus }
+ *   POST /audio-input/start           → { ok: true } | { ok: false, error }
  *     body: { locale?: string }
- *   POST /audio-input/stop     → { ok: true, transcript } | { ok: false, error }
+ *   POST /audio-input/stop            → { ok: true, transcript } | { ok: false, error }
+ *   POST /audio-input/remote/events   → { ok: true }   (helper → host, token-gated)
+ *   GET  /audio-input/remote/commands → { ok: true, command } (helper ← host, token-gated)
  *
- * Routes are plain JSON in/out (same-origin, like the shipped /lan-access
- * plugin), so the plugin needs no gateway or Typert machinery and works on
- * any harness version that mounts the webserver.
+ * Routes are plain JSON in/out (same-origin for the browser, bearer-token
+ * for the remote helper), so the plugin needs no gateway or Typert
+ * machinery and works on any harness version that mounts the webserver.
  *
  * @module dsh-audio-input
  */
@@ -25,9 +35,19 @@ import { fileURLToPath } from 'node:url'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import z from '@deepseek-ai/schemastery'
 import type { Context } from '@deepseek-ai/cordis'
-import type { DictationError, DictationPhase, DictationStatus } from './types.ts'
+import type {
+  DictationError,
+  DictationPhase,
+  DictationSource,
+  DictationStatus,
+} from './types.ts'
 
-export type { DictationError, DictationPhase, DictationStatus } from './types.ts'
+export type {
+  DictationError,
+  DictationPhase,
+  DictationSource,
+  DictationStatus,
+} from './types.ts'
 
 /** Plugin row config for `audio-input`. */
 export interface AudioInputConfig {
@@ -35,6 +55,12 @@ export interface AudioInputConfig {
   locale: string
   /** Force on-device recognition (offline; narrower language support). */
   onDevice: boolean
+  /**
+   * Shared secret for the remote-helper endpoints. Empty disables remote
+   * dictation (the endpoints reject every request). Set the same value on
+   * the remote helper's --token.
+   */
+  remoteToken: string
 }
 
 /** Stable Cordis plugin name (the loader row mounts this package). */
@@ -44,6 +70,7 @@ export const name = 'dsh-audio-input'
 export const Config: z<AudioInputConfig> = z.object({
   locale: z.string().default('en-US'),
   onDevice: z.boolean().default(false),
+  remoteToken: z.string().default(''),
 })
 
 /** One webserver service slice this plugin reads (structural subset). */
@@ -61,7 +88,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-/** One NDJSON event emitted by the native helper. */
+/** One NDJSON event emitted by a helper (local subprocess or remote helper). */
 interface HelperEvent {
   type: string
   seq?: number
@@ -70,8 +97,16 @@ interface HelperEvent {
   message?: string
 }
 
-/** Ceiling for a stop() to flush the final transcript before forced termination. */
+/** One command queued for the remote helper to poll. */
+interface RemoteCommand {
+  command: 'start' | 'stop'
+  locale?: string
+}
+
+/** Ceiling for a stop() to flush the final transcript before giving up. */
 const STOP_TIMEOUT_MS = 8_000
+/** Remote-helper heartbeat window: longer silence marks it disconnected. */
+const REMOTE_TIMEOUT_MS = 8_000
 /** Retained stderr tail surfaced in failure diagnostics. */
 const STDERR_TAIL = 4096
 /** Helper binary shipped with this package (relative to lib/). */
@@ -120,12 +155,13 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
 }
 
 /**
- * The dictation controller: helper subprocess lifecycle, NDJSON protocol
- * parsing, and the status snapshot the routes serve.
+ * The dictation controller: local helper subprocess + remote-helper registry,
+ * NDJSON protocol parsing, and the status snapshot the routes serve.
  */
 class DictationController {
   private child: ChildProcessWithoutNullStreams | undefined
   private phase: DictationPhase = 'idle'
+  private source: DictationSource | null = null
   private partial = ''
   private lastFinal = ''
   private lastFinalSeq = 0
@@ -135,13 +171,21 @@ class DictationController {
   private stderrTail = ''
   private stopResolve: ((transcript: string) => void) | undefined
   private stopPromise: Promise<string> | undefined
+  private remoteLastSeen = 0
+  private pendingCommands: RemoteCommand[] = []
 
   constructor(
     private readonly locale: string,
     private readonly onDevice: boolean,
+    private readonly remoteToken: string,
   ) {}
 
-  /** Whether the native helper is usable on this host. */
+  /** Whether a remote helper is currently registered (heartbeat window). */
+  private remoteConnected(): boolean {
+    return this.remoteToken !== '' && Date.now() - this.remoteLastSeen < REMOTE_TIMEOUT_MS
+  }
+
+  /** Whether the local native helper is usable on this host. */
   private helperAvailable(): boolean {
     if (process.platform !== 'darwin') return false
     return existsSync(this.helperBinary())
@@ -156,6 +200,17 @@ class DictationController {
 
   /** The full pollable snapshot. */
   status(): DictationStatus {
+    // Remote-lost guard: a dead helper must not leave the UI stuck in a
+    // non-idle phase. The previous error (permission denied on the remote
+    // Mac, ...) wins over the generic disconnect message.
+    if (this.source === 'remote' && !this.remoteConnected() && this.phase !== 'idle') {
+      this.phase = 'idle'
+      this.pendingCommands = []
+      if (this.error === null) {
+        this.error = { code: 'remote-lost', message: 'remote helper disconnected' }
+      }
+      this.settleStop()
+    }
     const available = this.helperAvailable()
     return {
       phase: this.phase,
@@ -171,20 +226,42 @@ class DictationController {
       lastFinalSeq: this.lastFinalSeq,
       seq: this.seq,
       error: this.error,
+      source: this.phase === 'idle' ? null : this.source,
+      remoteConnected: this.remoteConnected(),
     }
   }
 
-  /** Begin dictation: spawn the native helper. */
+  /** Begin dictation: remote helper when registered, else the local helper. */
   async start(localeOverride?: string): Promise<{ ok: true } | { ok: false; error: DictationError }> {
-    if (!this.helperAvailable()) {
-      const unavailable = this.status().unavailableReason
-      return { ok: false, error: { code: 'unavailable', message: unavailable ?? 'audio input unavailable' } }
-    }
     if (this.phase !== 'idle') {
       return { ok: false, error: { code: 'busy', message: `dictation already in phase ${this.phase}` } }
     }
     const locale = localeOverride ?? this.locale
+    if (this.remoteConnected()) {
+      this.phase = 'starting'
+      this.source = 'remote'
+      this.error = null
+      this.partial = ''
+      this.lastFinal = ''
+      this.lastFinalSeq = 0
+      this.pendingCommands = [{ command: 'start', locale }]
+      return { ok: true }
+    }
+    if (this.remoteToken !== '') {
+      return {
+        ok: false,
+        error: {
+          code: 'remote-offline',
+          message: 'remote helper is not connected — run dsh-audio-speech --remote on the remote Mac',
+        },
+      }
+    }
+    if (!this.helperAvailable()) {
+      const unavailable = this.status().unavailableReason
+      return { ok: false, error: { code: 'unavailable', message: unavailable ?? 'audio input unavailable' } }
+    }
     this.phase = 'starting'
+    this.source = 'local'
     this.error = null
     this.partial = ''
     this.lastFinal = ''
@@ -195,32 +272,71 @@ class DictationController {
       return { ok: true }
     } catch (cause) {
       this.phase = 'idle'
+      this.source = null
       this.error = { code: 'spawn-failed', message: cause instanceof Error ? cause.message : String(cause) }
       return { ok: false, error: this.error }
     }
   }
 
-  /** End dictation: flush the final transcript, then tear the helper down. */
+  /** End dictation: flush the final transcript, then tear the source down. */
   async stop(): Promise<{ ok: true; transcript: string } | { ok: false; error: DictationError }> {
     if (this.phase !== 'recording' && this.phase !== 'starting') {
       return { ok: false, error: { code: 'not-recording', message: 'no active dictation' } }
     }
     this.phase = 'stopping'
     try {
-      const transcript = await this.finishHelper()
+      const transcript = this.source === 'remote'
+        ? await this.finishRemote()
+        : await this.finishHelper()
       this.phase = 'idle'
+      this.source = null
       return { ok: true, transcript }
     } catch (cause) {
       this.phase = 'idle'
+      this.source = null
       this.error = { code: 'stop-failed', message: cause instanceof Error ? cause.message : String(cause) }
       return { ok: false, error: this.error }
     }
   }
 
-  /** Terminate any live helper (service disposal / plugin unload). */
+  /** Terminate any live local helper (service disposal / plugin unload). */
   dispose(): void {
     void this.terminateHelper()
   }
+
+  // ── remote-helper registry (token-gated routes) ─────────────────────────
+
+  /** Whether a request carries the configured remote token. */
+  remoteAuthorized(req: IncomingMessage): boolean {
+    return this.remoteToken !== '' && req.headers.authorization === `Bearer ${this.remoteToken}`
+  }
+
+  /** Refresh the remote helper's heartbeat. */
+  remoteTouch(): void {
+    this.remoteLastSeen = Date.now()
+  }
+
+  /** Take the oldest queued command for the polling helper (FIFO, one per poll). */
+  takeRemoteCommand(): RemoteCommand | null {
+    return this.pendingCommands.shift() ?? null
+  }
+
+  /**
+   * Apply one event posted by the remote helper. Events are honored only
+   * while this host's dictation is in remote mode, so a stale helper cannot
+   * write into a local session's state.
+   */
+  applyRemoteEvent(body: Record<string, unknown>): void {
+    if (this.source !== 'remote') return
+    const type = typeof body.type === 'string' ? body.type : ''
+    const seq = typeof body.seq === 'number' ? body.seq : undefined
+    const text = typeof body.text === 'string' ? body.text : undefined
+    const code = typeof body.code === 'string' ? body.code : undefined
+    const message = typeof body.message === 'string' ? body.message : undefined
+    this.applyEvent({ type, seq, text, code, message })
+  }
+
+  // ── local helper subprocess ─────────────────────────────────────────────
 
   private async spawnHelper(locale: string): Promise<void> {
     const argv = [this.helperBinary(), '--locale', locale]
@@ -260,6 +376,9 @@ class DictationController {
   private applyEvent(event: HelperEvent): void {
     this.seq = Math.max(this.seq, event.seq ?? 0)
     switch (event.type) {
+      case 'ready':
+        if (this.phase === 'starting') this.phase = 'recording'
+        break
       case 'partial':
         if (event.text !== undefined) this.partial = event.text
         break
@@ -269,6 +388,10 @@ class DictationController {
           this.lastFinal = event.text
           this.lastFinalSeq = event.seq ?? this.lastFinalSeq + 1
         }
+        this.settleStop()
+        break
+      case 'stopped':
+        this.settleStop()
         break
       case 'error':
         this.error = {
@@ -328,6 +451,20 @@ class DictationController {
     return transcript
   }
 
+  /** Queue the stop for the remote helper and await its final, bounded. */
+  private async finishRemote(): Promise<string> {
+    this.pendingCommands = [{ command: 'stop' }]
+    if (this.stopPromise === undefined) {
+      this.stopPromise = new Promise<string>(resolve => {
+        this.stopResolve = resolve
+      })
+    }
+    return await Promise.race([
+      this.stopPromise,
+      new Promise<string>(resolve => setTimeout(() => resolve(this.lastFinal), STOP_TIMEOUT_MS)),
+    ])
+  }
+
   /** Terminate the helper process tree and wait for quiescence, bounded. */
   private async terminateHelper(): Promise<void> {
     const child = this.child
@@ -344,7 +481,7 @@ class DictationController {
   }
 }
 
-/** Mount the three /audio-input routes on the web server. */
+/** Mount the dictation routes on the web server. */
 function registerRoutes(ctx: Context, controller: DictationController): void {
   ctx.inject(['webServer'], (httpCtx) => {
     httpCtx.effect(() => {
@@ -392,6 +529,48 @@ function registerRoutes(ctx: Context, controller: DictationController): void {
         },
       }))
 
+      // Remote-helper event intake (helper → host).
+      disposers.push(httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/audio-input/remote/events',
+        handler: async (req, res) => {
+          if (req.method !== 'POST') {
+            writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } })
+            return
+          }
+          if (!controller.remoteAuthorized(req)) {
+            writeJson(res, 401, { ok: false, error: { code: 'unauthorized', message: 'invalid or missing remote token' } })
+            return
+          }
+          const body = await readJsonBody(req)
+          if (body === null) {
+            writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'expected a JSON object body' } })
+            return
+          }
+          controller.remoteTouch()
+          controller.applyRemoteEvent(body)
+          writeJson(res, 200, { ok: true })
+        },
+      }))
+
+      // Remote-helper command poll (helper ← host).
+      disposers.push(httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/audio-input/remote/commands',
+        handler: (req, res) => {
+          if (req.method !== 'GET') {
+            writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } })
+            return
+          }
+          if (!controller.remoteAuthorized(req)) {
+            writeJson(res, 401, { ok: false, error: { code: 'unauthorized', message: 'invalid or missing remote token' } })
+            return
+          }
+          controller.remoteTouch()
+          writeJson(res, 200, { ok: true, command: controller.takeRemoteCommand() })
+        },
+      }))
+
       return () => {
         for (const dispose of disposers) dispose()
       }
@@ -405,7 +584,7 @@ function registerRoutes(ctx: Context, controller: DictationController): void {
  * @param config - plugin row config.
  */
 export function apply(ctx: Context, config: AudioInputConfig): void {
-  const controller = new DictationController(config.locale, config.onDevice)
+  const controller = new DictationController(config.locale, config.onDevice, config.remoteToken)
   ctx.effect(() => () => {
     controller.dispose()
   }, 'dsh-audio-input: helper lifecycle')
