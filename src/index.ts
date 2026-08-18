@@ -30,7 +30,7 @@
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import z from '@deepseek-ai/schemastery'
@@ -526,6 +526,28 @@ function registerRoutes(ctx: Context, controller: DictationController): void {
           }
           const result = await controller.stop()
           writeJson(res, 200, result)
+        },
+      }))
+
+      // Serve the compiled native helper over HTTP, so a remote Mac can
+      // fetch it with one curl (no file transfer tooling needed):
+      //   curl -o ~/dsh-audio-speech http://<server>:3080/audio-input/helper
+      disposers.push(httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/audio-input/helper',
+        handler: (_req, res) => {
+          const binary = fileURLToPath(new URL(HELPER_RELATIVE, import.meta.url))
+          if (!existsSync(binary)) {
+            writeJson(res, 404, { ok: false, error: { code: 'binary-missing', message: 'native helper binary not found (run pnpm build:native)' } })
+            return
+          }
+          const data = readFileSync(binary)
+          res.writeHead(200, {
+            'content-type': 'application/octet-stream',
+            'content-length': data.length,
+            'content-disposition': 'attachment; filename="dsh-audio-speech"',
+          })
+          res.end(data)
         },
       }))
 

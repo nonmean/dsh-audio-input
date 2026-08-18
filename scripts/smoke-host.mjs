@@ -36,14 +36,15 @@ function fakeReq(method, body) {
 
 /** Minimal fake res capturing the JSON payload. */
 function fakeRes() {
-  let payload = null
+  let raw = null
   let status = 0
   return {
     res: {
       writeHead(code) { status = code },
-      end(text) { payload = JSON.parse(text) },
+      end(text) { raw = text },
     },
-    get payload() { return payload },
+    get payload() { try { return JSON.parse(raw) } catch { return null } },
+    get raw() { return raw },
     get status() { return status },
   }
 }
@@ -75,7 +76,7 @@ function routeHarness() {
     const req = fakeReq(body === undefined ? 'GET' : 'POST', body)
     req.headers = headers
     await routes.get(path)(req, r.res)
-    return { payload: r.payload, status: r.status }
+    return { payload: r.payload, status: r.status, raw: r.raw }
   }
   return { call, routes, disposers, applyPlugin: (config) => apply(ctx, config) }
 }
@@ -89,6 +90,12 @@ async function localFlow() {
   if (!status1.payload.ok || status1.payload.status.phase !== 'idle') throw new Error('status#1')
   if (status1.payload.status.available !== true) throw new Error('expected available on macOS with built binary')
   if (status1.payload.status.source !== null) throw new Error('expected null source while idle')
+
+  const helper = await h.call('/audio-input/helper')
+  const magic = Buffer.from(helper.raw ?? '')
+  if (magic.length < 4 || magic[0] !== 0xCF || magic[1] !== 0xFA || magic[2] !== 0xED || magic[3] !== 0xFE) {
+    throw new Error('helper route did not serve the Mach-O binary (got ' + magic.length + ' bytes)')
+  }
 
   const start = await h.call('/audio-input/start', {})
   if (start.payload.ok !== true) throw new Error('start failed')
