@@ -61,9 +61,7 @@ export function DictationChip(_props: DictationChipProps) {
         ? translate('chipStopping')
         : status?.source === 'remote'
           ? translate('chipRecordingRemote')
-          : status?.source === 'stream'
-            ? translate('chipRecordingStream')
-            : translate('chipRecording')
+          : translate('chipRecording')
 
   const partial = status?.partial ?? ''
 

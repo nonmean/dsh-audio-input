@@ -21,7 +21,7 @@ const HELP = fileURLToPath(new URL('../native/bin/dsh-audio-speech', import.meta
 
 /** Minimal fake req with a JSON body (or none). */
 function fakeReq(method, body) {
-  const req = { method, headers: {}, socket: { remoteAddress: '127.0.0.1' } }
+  const req = { method, headers: {} }
   if (body !== undefined) {
     const chunks = [Buffer.from(JSON.stringify(body))]
     req.on = (event, fn) => {
@@ -74,14 +74,6 @@ function routeHarness() {
     const r = fakeRes()
     const req = fakeReq(body === undefined ? 'GET' : 'POST', body)
     req.headers = headers
-    // Raw Buffer bodies (stream chunks) feed through the same fake req.
-    if (Buffer.isBuffer(body)) {
-      const chunks = [body]
-      req.on = (event, fn) => {
-        if (event === 'data') for (const c of chunks) fn(c)
-        if (event === 'end') setTimeout(fn, 0)
-      }
-    }
     await routes.get(path)(req, r.res)
     return { payload: r.payload, status: r.status }
   }
@@ -257,65 +249,7 @@ async function realHelperRemote() {
   console.log('real helper remote mode OK (events:', events.map(e => e.type).join(','), ')')
 }
 
-async function streamFlow() {
-  console.log('── stream flow (simulated browser) ──')
-  const h = routeHarness()
-  h.applyPlugin({ locale: 'en-US', onDevice: false, remoteToken: '', streamEnabled: true })
-
-  const status0 = await h.call('/audio-input/status')
-  if (status0.payload.status.streamSupported !== true) throw new Error('expected streamSupported')
-  if (status0.payload.status.clientLoopback !== true) throw new Error('expected clientLoopback')
-
-  // Open the stream session (spawns the helper in --stream mode).
-  const opened = await h.call('/audio-input/stream', { locale: 'en-US' })
-  if (opened.payload.ok !== true) throw new Error('stream open failed: ' + JSON.stringify(opened.payload))
-  let st = await h.call('/audio-input/status')
-  if (st.payload.status.phase !== 'starting' || st.payload.status.source !== 'stream') {
-    throw new Error('expected starting/stream: ' + JSON.stringify(st.payload.status))
-  }
-
-  // Feed one PCM chunk (silence) — accepted while the session is active.
-  const chunk = await h.call('/audio-input/stream-chunk', Buffer.alloc(8192), { 'content-type': 'application/octet-stream' })
-  if (chunk.payload.ok !== true) throw new Error('chunk rejected: ' + JSON.stringify(chunk.payload))
-
-  // Stop: closes the helper stdin; the final transcript settles the stop.
-  const stopPromise = h.call('/audio-input/stop', {})
-  const stop = await stopPromise
-  if (stop.payload.ok !== true) throw new Error('stream stop failed: ' + JSON.stringify(stop.payload))
-  st = await h.call('/audio-input/status')
-  if (st.payload.status.phase !== 'idle' || st.payload.status.source !== null) {
-    throw new Error('expected idle after stream stop')
-  }
-
-  // Chunks after the session ended are rejected.
-  const late = await h.call('/audio-input/stream-chunk', Buffer.alloc(8192), { 'content-type': 'application/octet-stream' })
-  if (late.status !== 409) throw new Error('expected 409 for late chunk, got ' + late.status)
-  console.log('stream flow OK')
-}
-
-async function helperStreamMode() {
-  console.log('── helper --stream mode (silence input) ──')
-  const child = spawn(HELP, ['--stream', '--locale', 'en-US'], {
-    env: { ...process.env, DSH_AUDIO_SKIP_PERMISSIONS: '1' },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  })
-  let out = ''
-  child.stdout.on('data', (d) => { out += d })
-  child.stderr.on('data', (d) => { process.stderr.write(d) })
-  child.stdin.write(JSON.stringify({ mode: 'stream', sampleRate: 16000, channels: 1, format: 'int16' }) + '\n')
-  child.stdin.write(Buffer.alloc(16000 * 2)) // 1 s of silence
-  setTimeout(() => { child.stdin.end() }, 200)
-  const code = await new Promise((resolve) => child.once('exit', resolve))
-  const types = out.trim().split('\n').filter(Boolean).map((line) => JSON.parse(line).type)
-  if (code !== 0 || !types.includes('ready') || !types.includes('final') || !types.includes('stopped')) {
-    throw new Error('unexpected stream-mode outcome code=' + code + ' types=' + types.join(','))
-  }
-  console.log('helper --stream mode OK (types: ' + types.join(',') + ')')
-}
-
 await localFlow()
 await remoteFlow()
-await streamFlow()
 await realHelperRemote()
-await helperStreamMode()
 console.log('SMOKE OK')

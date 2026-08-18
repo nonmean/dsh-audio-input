@@ -61,34 +61,7 @@ Optional row config in your profile's `cordis.patch.yml`:
     locale: 'en-US'    # BCP 47 recognizer locale (default en-US)
     onDevice: false    # true = force on-device recognition (offline)
     remoteToken: ''    # shared secret enabling remote dictation (see below)
-    streamEnabled: true  # browser-mic streaming (zero-install default)
 ```
-
-## Browser-mic streaming — zero installation (default)
-
-The mic button first tries **browser-mic streaming**: the browser captures
-its own microphone (`getUserMedia`), downsamples to 16 kHz mono Int16, and
-POSTs 256 ms PCM chunks to `/audio-input/stream-chunk`; the server feeds
-them to the same `SFSpeechRecognizer` helper (in `--stream` mode, no
-microphone needed on the server Mac). **Nothing is installed on the client
-machine** — this is how the button works by default, including from
-Windows/Linux browsers.
-
-> ⚠️ **One browser-platform constraint:** `getUserMedia` requires a
-> *secure context* (HTTPS or localhost). A plain-HTTP LAN page
-> (`http://192.168.x.x:3080`) is not one, so the browser refuses the mic
-> there. The button then explains the options instead of misbehaving:
->
-> - open the GUI via `http://localhost:3080` on the client (e.g.
->   `ssh -L 3080:localhost:3080 user@<server>` — ssh ships with macOS, no
->   installation), or
-> - run the remote native helper on the client (next section), or
-> - serve the GUI over HTTPS.
-
-Source selection, first match wins: a registered remote helper → browser
-stream (secure context) → native local mic (only when the browser is on the
-server machine, detected by client IP) → otherwise the button explains the
-block. Disable streaming with `streamEnabled: false` in the row config.
 
 ## Remote dictation (another Mac)
 
