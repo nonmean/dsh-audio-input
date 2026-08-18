@@ -1,22 +1,34 @@
 /**
  * The composer mic button (conversation.input.right seat, session scope).
  *
- * Owns the dictation lifecycle for the session it renders in: click to
- * start, click again to stop and commit the final transcript into the
- * composer draft. While dictation runs elsewhere, the button renders
- * disabled with an explanatory title. Live partials and errors render in the
- * dock chip (DictationChip), which reads the same module store.
+ * Dictation source selection (first match wins):
  *
- * Polling: while the host phase is not idle (or an RPC is in flight), the
- * button polls /audio-input/status every 250 ms and merges the snapshot into
- * the shared store — partials stay fresh and helper-side failures surface
- * without any event channel.
+ *  1. remote — a remote helper is registered (status.remoteConnected): the
+ *     server drives the helper running on another Mac (recognition there).
+ *  2. stream — browser-mic streaming (status.streamSupported AND a secure
+ *     context): the browser's own microphone is streamed to the server's
+ *     Speech framework. Zero installation on the client machine — this is
+ *     the default for everyone.
+ *  3. local — the browser is on the server machine (status.clientLoopback):
+ *     the server Mac's microphone via the native helper.
+ *  4. blocked — a LAN client on plain HTTP: browsers refuse getUserMedia
+ *     outside a secure context, and native-local would use the wrong mic.
+ *     The button then explains the options (HTTPS/localhost or the remote
+ *     helper) instead of silently misbehaving.
+ *
+ * Click to start, click again to stop and commit the final transcript into
+ * the composer draft. While dictation runs elsewhere, the button renders
+ * disabled. Live partials and errors render in the dock chip
+ * (DictationChip), which reads the same module store.
  */
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { audioInputStart, audioInputStatus, audioInputStop } from './api.ts'
+import {
+  audioInputStart, audioInputStreamChunk, audioInputStreamStart, audioInputStatus, audioInputStop,
+} from './api.ts'
 import {
   getAudioInputState, patchAudioInput, subscribeAudioInput,
 } from './store.ts'
+import { startBrowserCapture, type BrowserCaptureHandle } from './browser-capture.ts'
 import { translate, useLocale } from './locales.ts'
 
 /** The registration-side injected face: the session this button renders in. */
@@ -68,8 +80,13 @@ function MicIcon({ active }: { active: boolean }) {
   )
 }
 
+/** Whether the page is a secure context (required for getUserMedia). */
+function isSecureContext(): boolean {
+  return typeof window === 'undefined' ? false : window.isSecureContext === true
+}
+
 /** The composer mic button. */
-export function DictationButton({ sessionId, inputActions, useInput, }: DictationButtonProps) {
+export function DictationButton({ sessionId, inputActions, useInput }: DictationButtonProps) {
   const state = useSyncExternalStore(subscribeAudioInput, getAudioInputState)
   const [recording, setRecording] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -80,12 +97,22 @@ export function DictationButton({ sessionId, inputActions, useInput, }: Dictatio
   draftRef.current = draft
   // Locale subscription keeps copy fresh on language switches.
   const _locale = useLocale()
+  const captureRef = useRef<BrowserCaptureHandle | undefined>(undefined)
+  const stoppingRef = useRef(false)
 
   const status = state.status
   const phase = status?.phase ?? 'idle'
   const active = phase !== 'idle'
   const activeElsewhere = active && state.ownerSession !== sessionId
   const disabled = busy || (active && state.ownerSession !== sessionId)
+
+  // Which dictation source this browser should use.
+  const mode = ((): 'remote' | 'stream' | 'local' | 'blocked' => {
+    if (status?.remoteConnected === true) return 'remote'
+    if (status?.streamSupported === true && isSecureContext()) return 'stream'
+    if (status?.clientLoopback === true) return 'local'
+    return 'blocked'
+  })()
 
   // Poll while dictation is active anywhere (or an RPC is in flight).
   useEffect(() => {
@@ -108,45 +135,108 @@ export function DictationButton({ sessionId, inputActions, useInput, }: Dictatio
     }
   }, [active, state.busy])
 
+  /** Stop the browser capture and commit the transcript via the stop RPC. */
+  const stopAndCommit = useCallback(async (): Promise<void> => {
+    stoppingRef.current = true
+    captureRef.current?.stop()
+    captureRef.current = undefined
+    try {
+      const result = await audioInputStop()
+      if (result.ok) {
+        patchAudioInput({ status: null, ownerSession: null, localError: null })
+        const transcript = result.transcript.trim()
+        if (transcript !== '' && inputActions !== undefined) {
+          const current = draftRef.current
+          inputActions.setDraft(current.trim() === '' ? transcript : `${current.trimEnd()} ${transcript}`)
+        }
+        setRecording(false)
+      } else {
+        patchAudioInput({ localError: result.error })
+      }
+    } finally {
+      stoppingRef.current = false
+      setBusy(false)
+    }
+  }, [inputActions])
+
+  /** Stream flow: browser mic → chunked PCM → server recognition. */
+  const startStream = useCallback(async (): Promise<void> => {
+    const opened = await audioInputStreamStart()
+    if (!opened.ok) {
+      patchAudioInput({ localError: opened.error })
+      return
+    }
+    setRecording(true)
+    patchAudioInput({ ownerSession: sessionId, localError: null })
+    try {
+      const capture = await startBrowserCapture((bytes) => {
+        if (stoppingRef.current) return
+        void audioInputStreamChunk(bytes).then((result) => {
+          if (!result.ok && !stoppingRef.current) {
+            patchAudioInput({ localError: result.error })
+            captureRef.current?.stop()
+            captureRef.current = undefined
+          }
+        })
+      })
+      captureRef.current = capture
+    } catch (cause) {
+      // Mic permission denied, insecure context, or a browser quirk: close
+      // the server session and surface the reason.
+      setRecording(false)
+      await audioInputStop().catch(() => undefined)
+      patchAudioInput({
+        ownerSession: null,
+        localError: {
+          code: 'mic-denied',
+          message: cause instanceof Error
+            ? `Browser microphone unavailable: ${cause.message}`
+            : 'Browser microphone unavailable',
+        },
+      })
+    }
+  }, [sessionId])
+
   const handleClick = useCallback(async () => {
     if (disabled) return
     const hostPhase = getAudioInputState().status?.phase ?? 'idle'
     if (hostPhase === 'recording' || hostPhase === 'starting') {
       // Stop and commit into this session's draft.
-      if (state.ownerSession !== sessionId) return
+      if (getAudioInputState().ownerSession !== sessionId) return
       setBusy(true)
-      try {
-        const result = await audioInputStop()
+      await stopAndCommit()
+      return
+    }
+    // Start dictation.
+    if (mode === 'blocked') {
+      patchAudioInput({
+        localError: {
+          code: 'browser-mic-blocked',
+          message: 'Your browser cannot use its microphone over plain HTTP on the LAN. '
+            + 'Open the GUI via http://localhost:3080 (e.g. an SSH tunnel), add HTTPS, '
+            + 'or run dsh-audio-speech --remote on this Mac for native dictation.',
+        },
+      })
+      return
+    }
+    setBusy(true)
+    try {
+      if (mode === 'stream') {
+        await startStream()
+      } else {
+        // remote or local: the server owns the capture.
+        const result = await audioInputStart()
         if (result.ok) {
-          patchAudioInput({ status: null, ownerSession: null, localError: null })
-          const transcript = result.transcript.trim()
-          if (transcript !== '' && inputActions !== undefined) {
-            const current = draftRef.current
-            inputActions.setDraft(current.trim() === '' ? transcript : `${current.trimEnd()} ${transcript}`)
-          }
-          setRecording(false)
+          setRecording(true)
+          patchAudioInput({ ownerSession: sessionId, localError: null })
         } else {
           patchAudioInput({ localError: result.error })
         }
-      } finally {
-        setBusy(false)
-      }
-      return
-    }
-    // Start dictation in this session.
-    setBusy(true)
-    try {
-      const result = await audioInputStart()
-      if (result.ok) {
-        setRecording(true)
-        patchAudioInput({ ownerSession: sessionId, localError: null })
-      } else {
-        patchAudioInput({ localError: result.error })
       }
     } finally {
       setBusy(false)
     }
-  }, [disabled, sessionId, inputActions, state.ownerSession])
+  }, [disabled, sessionId, mode, startStream, stopAndCommit])
 
   const aria = recording
     ? translate('buttonAriaStop')

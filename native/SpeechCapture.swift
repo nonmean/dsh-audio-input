@@ -75,6 +75,7 @@ final class Options {
   var showIntermediate = true
   var remoteBase: URL?
   var remoteToken: String?
+  var stream = false
 
   static func parse(_ args: [String]) -> Options {
     let options = Options()
@@ -96,6 +97,8 @@ final class Options {
       case "--token":
         index += 1
         if index < args.count { options.remoteToken = args[index] }
+      case "--stream":
+        options.stream = true
       case "--help", "-h":
         printHelp()
         exit(0)
@@ -110,6 +113,7 @@ final class Options {
   private static func printHelp() {
     print("dsh-audio-speech [--locale <id>] [--on-device] [--no-intermediate]")
     print("                 [--remote <server-base-url> --token <secret>]")
+    print("                 [--stream]  (read raw Int16 PCM from stdin)")
   }
 }
 
@@ -206,6 +210,8 @@ final class SpeechCapture: NSObject {
 
     if options.remoteBase != nil {
       startRemoteLoop()
+    } else if options.stream {
+      beginPermissionFlow()
     } else {
       beginPermissionFlow()
       watchStdin()
@@ -229,7 +235,11 @@ final class SpeechCapture: NSObject {
     }
     self.recognizer = recognizer
     if ProcessInfo.processInfo.environment["DSH_AUDIO_SKIP_PERMISSIONS"] == "1" {
-      startRecognition()
+      if options.stream {
+        startStreamRecognition()
+      } else {
+        startRecognition()
+      }
       return
     }
 
@@ -281,6 +291,11 @@ final class SpeechCapture: NSObject {
   private func requestMicrophonePermission() {
     guard !stopRequested else {
       stopRequested = false
+      return
+    }
+    if options.stream {
+      // No microphone needed: audio arrives as PCM on stdin.
+      startStreamRecognition()
       return
     }
     if #available(macOS 14.0, *) {
@@ -371,8 +386,13 @@ final class SpeechCapture: NSObject {
 
     task = recognizer.recognitionTask(with: request) { [self] result, error in
       if let error {
-        if (error as NSError).code == 216 && (error as NSError).domain == "kAFAssistantErrorDomain" {
+        let nsError = error as NSError
+        if nsError.code == 216 && nsError.domain == "kAFAssistantErrorDomain" {
           // endAudio() cancellation — the expected stop path.
+          finishStopped()
+        } else if nsError.code == 1110 && nsError.domain == "kAFAssistantErrorDomain" {
+          // "No speech detected": an empty final, not a failure.
+          emitEvent(type: "final", text: "")
           finishStopped()
         } else {
           fail(code: "recognition-failed", message: "Speech recognition failed: \(error.localizedDescription)")
@@ -399,6 +419,137 @@ final class SpeechCapture: NSObject {
 
     started = true
     emitEvent(type: "ready", locale: options.locale)
+  }
+
+  // MARK: - Stream mode (PCM on stdin)
+
+  private struct StreamHeader: Decodable {
+    let mode: String?
+    let sampleRate: Double?
+    let channels: Int?
+    let format: String?
+  }
+
+  private func startStreamRecognition() {
+    guard let recognizer else { return }
+    if !recognizer.isAvailable {
+      fail(code: "recognizer-unavailable", message: "Speech recognizer is not available")
+      exit(4)
+    }
+
+    let request = SFSpeechAudioBufferRecognitionRequest()
+    request.shouldReportPartialResults = options.showIntermediate
+    if options.onDevice { request.requiresOnDeviceRecognition = true }
+    self.request = request
+
+    task = recognizer.recognitionTask(with: request) { [self] result, error in
+      if let error {
+        let nsError = error as NSError
+        if nsError.code == 216 && nsError.domain == "kAFAssistantErrorDomain" {
+          // endAudio() cancellation — the expected stop path.
+          finishStopped()
+        } else if nsError.code == 1110 && nsError.domain == "kAFAssistantErrorDomain" {
+          // "No speech detected": a normal outcome when dictation stops
+          // without speech — an empty final, not a failure.
+          emitEvent(type: "final", text: "")
+          finishStopped()
+        } else {
+          fail(code: "recognition-failed", message: "Speech recognition failed: \(error.localizedDescription)")
+          stopCleanup()
+          exit(1)
+        }
+        return
+      }
+      guard let result else { return }
+      let text = result.bestTranscription.formattedString
+      if result.isFinal {
+        emitEvent(type: "final", text: text)
+        lastPartial = ""
+        finishStopped()
+      } else if options.showIntermediate && text != lastPartial {
+        lastPartial = text
+        emitEvent(type: "partial", text: text)
+      }
+    }
+
+    started = true
+    emitEvent(type: "ready", locale: options.locale)
+    readStreamPCM()
+  }
+
+  /// Read the stream header line, then raw Int16 PCM until EOF; EOF ends the
+  /// audio request (the recognition task delivers the final and exits).
+  private func readStreamPCM() {
+    guard let request else { return }
+    let format = AVAudioFormat(
+      commonFormat: .pcmFormatInt16,
+      sampleRate: 16000,
+      channels: 1,
+      interleaved: true)
+    guard let format else {
+      fail(code: "stream-format-error", message: "cannot create the PCM input format")
+      exit(1)
+    }
+
+    DispatchQueue.global(qos: .userInitiated).async { [self] in
+      // 1. Header line (the host writes it before any PCM bytes). readLine()
+      //    cannot be mixed with FileHandle reads on the same stream, so the
+      //    header is parsed from the raw byte stream here.
+      var headerAccumulator = Data()
+      var headerLine: String?
+      while headerLine == nil {
+        let data = FileHandle.standardInput.readData(ofLength: 4096)
+        if data.isEmpty {
+          // EOF before any header: nothing to recognize.
+          DispatchQueue.main.async { self.finishStopped() }
+          return
+        }
+        headerAccumulator.append(data)
+        if let newline = headerAccumulator.firstIndex(of: 0x0A) {
+          headerLine = String(data: headerAccumulator[..<newline], encoding: .utf8)
+          headerAccumulator.removeSubrange(...newline)
+        }
+      }
+      if let headerLine,
+         let header = try? JSONDecoder().decode(StreamHeader.self, from: Data(headerLine.utf8)),
+         header.mode == "stream", header.sampleRate == 16000, header.channels == 1, header.format == "int16" {
+        // Header matches the negotiated format.
+      } else {
+        DispatchQueue.main.async {
+          self.fail(code: "stream-header-error", message: "unexpected stream header")
+          self.exitAfterFailure()
+        }
+        return
+      }
+
+      // 2. PCM frames.
+      var accumulator = headerAccumulator
+      while true {
+        let data = FileHandle.standardInput.readData(ofLength: 8192)
+        if data.isEmpty {
+          break // EOF: the host ended the session.
+        }
+        accumulator.append(data)
+        let frames = accumulator.count / 2
+        if frames == 0 { continue }
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { continue }
+        buffer.frameLength = AVAudioFrameCount(frames)
+        accumulator.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+          if let base = raw.bindMemory(to: Int16.self).baseAddress {
+            buffer.int16ChannelData?[0].update(from: base, count: frames)
+          }
+        }
+        request.append(buffer)
+        accumulator.removeFirst(frames * 2)
+      }
+      DispatchQueue.main.async { self.stop() }
+    }
+  }
+
+  /// After a stream-header failure: report and exit (local-mode lifecycle).
+  private func exitAfterFailure() {
+    stopCleanup()
+    exit(1)
   }
 
   // MARK: - Control

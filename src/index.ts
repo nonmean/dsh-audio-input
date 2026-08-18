@@ -61,6 +61,12 @@ export interface AudioInputConfig {
    * the remote helper's --token.
    */
   remoteToken: string
+  /**
+   * Browser-mic streaming (getUserMedia on the client, PCM streamed to the
+   * server's Speech framework). On by default — it needs nothing installed
+   * on the client machine. Disable to force the server-Mac microphone path.
+   */
+  streamEnabled: boolean
 }
 
 /** Stable Cordis plugin name (the loader row mounts this package). */
@@ -71,6 +77,7 @@ export const Config: z<AudioInputConfig> = z.object({
   locale: z.string().default('en-US'),
   onDevice: z.boolean().default(false),
   remoteToken: z.string().default(''),
+  streamEnabled: z.boolean().default(true),
 })
 
 /** One webserver service slice this plugin reads (structural subset). */
@@ -173,11 +180,13 @@ class DictationController {
   private stopPromise: Promise<string> | undefined
   private remoteLastSeen = 0
   private pendingCommands: RemoteCommand[] = []
+  private streamIdleTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(
     private readonly locale: string,
     private readonly onDevice: boolean,
     private readonly remoteToken: string,
+    private readonly streamEnabled: boolean,
   ) {}
 
   /** Whether a remote helper is currently registered (heartbeat window). */
@@ -199,7 +208,7 @@ class DictationController {
   }
 
   /** The full pollable snapshot. */
-  status(): DictationStatus {
+  status(clientAddress?: string): DictationStatus {
     // Remote-lost guard: a dead helper must not leave the UI stuck in a
     // non-idle phase. The previous error (permission denied on the remote
     // Mac, ...) wins over the generic disconnect message.
@@ -228,6 +237,11 @@ class DictationController {
       error: this.error,
       source: this.phase === 'idle' ? null : this.source,
       remoteConnected: this.remoteConnected(),
+      streamSupported: this.streamEnabled && this.helperAvailable(),
+      clientLoopback: clientAddress === undefined
+        || clientAddress === '127.0.0.1'
+        || clientAddress === '::1'
+        || clientAddress === '::ffff:127.0.0.1',
     }
   }
 
@@ -287,7 +301,9 @@ class DictationController {
     try {
       const transcript = this.source === 'remote'
         ? await this.finishRemote()
-        : await this.finishHelper()
+        : this.source === 'stream'
+          ? await this.finishStream()
+          : await this.finishHelper()
       this.phase = 'idle'
       this.source = null
       return { ok: true, transcript }
@@ -301,6 +317,8 @@ class DictationController {
 
   /** Terminate any live local helper (service disposal / plugin unload). */
   dispose(): void {
+    if (this.streamIdleTimer !== undefined) clearTimeout(this.streamIdleTimer)
+    this.streamIdleTimer = undefined
     void this.terminateHelper()
   }
 
@@ -465,6 +483,110 @@ class DictationController {
     ])
   }
 
+  // ── browser-mic stream session ───────────────────────────────────────
+
+  /**
+   * Whether browser-mic streaming is usable: enabled by config and the
+   * native helper present on this (macOS) host.
+   */
+  private streamSupported(): boolean {
+    return this.streamEnabled && this.helperAvailable()
+  }
+
+  /**
+   * Open a stream session: spawn the helper in --stream mode (it reads raw
+   * PCM from stdin instead of the microphone), write the stream header, and
+   * wait for its ready event (speech authorization on this Mac).
+   */
+  async startStream(localeOverride?: string): Promise<{ ok: true } | { ok: false; error: DictationError }> {
+    if (!this.streamSupported()) {
+      return { ok: false, error: { code: 'stream-unavailable', message: 'browser-mic streaming is not available on this host' } }
+    }
+    if (this.phase !== 'idle') {
+      return { ok: false, error: { code: 'busy', message: `dictation already in phase ${this.phase}` } }
+    }
+    const locale = localeOverride ?? this.locale
+    this.phase = 'starting'
+    this.source = 'stream'
+    this.error = null
+    this.partial = ''
+    this.lastFinal = ''
+    this.lastFinalSeq = 0
+    try {
+      await this.spawnStreamHelper(locale)
+      return { ok: true }
+    } catch (cause) {
+      this.phase = 'idle'
+      this.source = null
+      this.error = { code: 'stream-spawn-failed', message: cause instanceof Error ? cause.message : String(cause) }
+      return { ok: false, error: this.error }
+    }
+  }
+
+  /**
+   * Append one PCM chunk from the browser to the stream helper's stdin.
+   * The inactivity timer treats a stalled browser as dead and closes the
+   * session so the UI does not stay stuck in recording.
+   */
+  writeChunk(chunk: Buffer): boolean {
+    if (this.phase !== 'recording' && this.phase !== 'starting') return false
+    if (this.source !== 'stream' || this.child === undefined) return false
+    this.child.stdin.write(chunk)
+    if (this.streamIdleTimer !== undefined) clearTimeout(this.streamIdleTimer)
+    this.streamIdleTimer = setTimeout(() => {
+      this.streamIdleTimer = undefined
+      if (this.source === 'stream' && this.phase !== 'idle') {
+        this.error = { code: 'stream-stalled', message: 'audio stream stalled (browser closed?) — dictation ended' }
+        void this.finishStream()
+      }
+    }, 15000)
+    return true
+  }
+
+  private async spawnStreamHelper(locale: string): Promise<void> {
+    const argv = [this.helperBinary(), '--stream', '--locale', locale]
+    if (this.onDevice) argv.push('--on-device')
+    const child = spawn(argv[0] as string, argv.slice(1), {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    this.child = child
+    this.buffer = ''
+    this.stderrTail = ''
+    child.stdout.on('data', (chunk: Buffer) => this.consumeStdout(chunk.toString('utf8')))
+    child.stderr.on('data', (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-STDERR_TAIL)
+    })
+    child.on('exit', (code, signal) => this.onHelperExit(code, signal))
+    child.on('error', (cause) => this.onHelperError(cause))
+    // Stream header line: the helper reads this BEFORE the raw PCM bytes.
+    child.stdin.write(JSON.stringify({
+      mode: 'stream',
+      sampleRate: 16000,
+      channels: 1,
+      format: 'int16',
+    }) + '\n')
+  }
+
+  /** End the stream session: close stdin (EOF ⇒ endAudio in the helper), await the final. */
+  private async finishStream(): Promise<string> {
+    if (this.streamIdleTimer !== undefined) clearTimeout(this.streamIdleTimer)
+    this.streamIdleTimer = undefined
+    const child = this.child
+    if (child === undefined) return this.lastFinal
+    if (this.stopPromise === undefined) {
+      this.stopPromise = new Promise<string>(resolve => {
+        this.stopResolve = resolve
+      })
+    }
+    child.stdin.end()
+    const transcript = await Promise.race([
+      this.stopPromise,
+      new Promise<string>(resolve => setTimeout(() => resolve(this.lastFinal), STOP_TIMEOUT_MS)),
+    ])
+    await this.terminateHelper()
+    return transcript
+  }
+
   /** Terminate the helper process tree and wait for quiescence, bounded. */
   private async terminateHelper(): Promise<void> {
     const child = this.child
@@ -490,8 +612,8 @@ function registerRoutes(ctx: Context, controller: DictationController): void {
       disposers.push(httpCtx.webServer.register({
         kind: 'exact',
         path: '/audio-input/status',
-        handler: (_req, res) => {
-          writeJson(res, 200, { ok: true, status: controller.status() })
+        handler: (req, res) => {
+          writeJson(res, 200, { ok: true, status: controller.status(req.socket.remoteAddress) })
         },
       }))
 
@@ -526,6 +648,63 @@ function registerRoutes(ctx: Context, controller: DictationController): void {
           }
           const result = await controller.stop()
           writeJson(res, 200, result)
+        },
+      }))
+
+      // Browser-mic stream: open a stream session (spawns the helper).
+      disposers.push(httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/audio-input/stream',
+        handler: async (req, res) => {
+          if (req.method !== 'POST') {
+            writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } })
+            return
+          }
+          const body = await readJsonBody(req)
+          if (body === null) {
+            writeJson(res, 400, { ok: false, error: { code: 'bad-request', message: 'expected a JSON object body' } })
+            return
+          }
+          const locale = typeof body.locale === 'string' && body.locale.trim() !== ''
+            ? body.locale
+            : undefined
+          const result = await controller.startStream(locale)
+          writeJson(res, 200, result)
+        },
+      }))
+
+      // Browser-mic stream: append one PCM chunk (raw application/octet-stream).
+      disposers.push(httpCtx.webServer.register({
+        kind: 'exact',
+        path: '/audio-input/stream-chunk',
+        handler: async (req, res) => {
+          if (req.method !== 'POST') {
+            writeJson(res, 405, { ok: false, error: { code: 'method-error', message: 'method not allowed' } })
+            return
+          }
+          const chunks: Buffer[] = []
+          let total = 0
+          const body = await new Promise<Buffer | null>((resolve) => {
+            req.on('data', (chunk: Buffer) => {
+              total += chunk.length
+              if (total > MAX_BODY_BYTES) {
+                resolve(null)
+                req.destroy()
+                return
+              }
+              chunks.push(chunk)
+            })
+            req.on('end', () => resolve(Buffer.concat(chunks)))
+            req.on('error', () => resolve(null))
+          })
+          if (body === null) {
+            writeJson(res, 413, { ok: false, error: { code: 'payload-too-large', message: 'chunk too large' } })
+            return
+          }
+          const accepted = controller.writeChunk(body)
+          writeJson(res, accepted ? 200 : 409, accepted
+            ? { ok: true }
+            : { ok: false, error: { code: 'no-stream-session', message: 'no active browser-mic stream session' } })
         },
       }))
 
@@ -584,7 +763,12 @@ function registerRoutes(ctx: Context, controller: DictationController): void {
  * @param config - plugin row config.
  */
 export function apply(ctx: Context, config: AudioInputConfig): void {
-  const controller = new DictationController(config.locale, config.onDevice, config.remoteToken)
+  const controller = new DictationController(
+    config.locale,
+    config.onDevice,
+    config.remoteToken,
+    config.streamEnabled,
+  )
   ctx.effect(() => () => {
     controller.dispose()
   }, 'dsh-audio-input: helper lifecycle')

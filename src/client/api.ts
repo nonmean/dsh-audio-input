@@ -58,3 +58,43 @@ export async function audioInputStop(): Promise<{ ok: true; transcript: string }
   }
   return result
 }
+
+/** Open a browser-mic stream session (spawns the server-side --stream helper). */
+export async function audioInputStreamStart(
+  locale?: string,
+): Promise<{ ok: true } | { ok: false; error: DictationError }> {
+  return await call<{ ok: true }>('/audio-input/stream', locale === undefined ? {} : { locale })
+}
+
+/** Append one raw PCM chunk to the active stream session. */
+export async function audioInputStreamChunk(
+  bytes: ArrayBuffer,
+): Promise<{ ok: true } | { ok: false; error: DictationError }> {
+  let response: Response
+  try {
+    response = await fetch('/audio-input/stream-chunk', {
+      method: 'POST',
+      headers: { 'content-type': 'application/octet-stream' },
+      body: bytes,
+    })
+  } catch (cause) {
+    return { ok: false, error: { code: 'transport-error', message: cause instanceof Error ? cause.message : String(cause) } }
+  }
+  if (response.status === 409) {
+    return { ok: false, error: { code: 'no-stream-session', message: 'no active stream session' } }
+  }
+  let payload: unknown
+  try {
+    payload = await response.json()
+  } catch {
+    return { ok: false, error: { code: 'bad-response', message: `HTTP ${response.status} from /audio-input/stream-chunk` } }
+  }
+  if (typeof payload === 'object' && payload !== null && (payload as { ok?: unknown }).ok === true) {
+    return { ok: true }
+  }
+  const error = (payload as { error?: unknown } | null)?.error
+  if (typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string') {
+    return { ok: false, error: error as DictationError }
+  }
+  return { ok: false, error: { code: 'bad-response', message: 'unexpected response' } }
+}
